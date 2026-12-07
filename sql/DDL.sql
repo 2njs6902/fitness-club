@@ -86,3 +86,19 @@ create table classRegistrations
 		foreign key (class_id) references fitnessClasses,
         foreign key (member_id) references members
 	);
+
+CREATE OR REPLACE VIEW class_schedule AS
+SELECT
+    fc.class_id,
+    fc.name AS class_name,
+    fc.trainer_id,
+    t.name AS trainer_name,
+    r.name AS room_name,
+    fc.start_time,
+    fc.end_time,
+    fc.capacity - COUNT(cr.registration_id) AS spots_left
+FROM fitnessClasses AS fc
+JOIN trainers AS t ON t.trainer_id = fc.trainer_id
+JOIN rooms AS r ON r.room_id = fc.room_id
+LEFT JOIN classRegistrations AS cr ON cr.class_id = fc.class_id
+GROUP BY fc.class_id, t.name, r.name;
