@@ -87,6 +87,20 @@ create table classRegistrations
         foreign key (member_id) references members
 	);
 
+CREATE TABLE app_accounts (
+    username text PRIMARY KEY,
+    password_salt bytea NOT NULL,
+    password_hash bytea NOT NULL,
+    role text NOT NULL,
+    member_id integer UNIQUE REFERENCES members,
+    trainer_id integer UNIQUE REFERENCES trainers,
+    CHECK (
+        (role = 'member' AND member_id IS NOT NULL AND trainer_id IS NULL)
+        OR (role = 'trainer' AND trainer_id IS NOT NULL AND member_id IS NULL)
+        OR (role = 'admin' AND member_id IS NULL AND trainer_id IS NULL)
+    )
+);
+
 CREATE OR REPLACE VIEW class_schedule AS
 SELECT
     fc.class_id,
@@ -102,3 +116,31 @@ JOIN trainers AS t ON t.trainer_id = fc.trainer_id
 JOIN rooms AS r ON r.room_id = fc.room_id
 LEFT JOIN classRegistrations AS cr ON cr.class_id = fc.class_id
 GROUP BY fc.class_id, t.name, r.name;
+
+CREATE OR REPLACE FUNCTION check_class_room_capacity()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    room_capacity integer;
+BEGIN
+    SELECT capacity INTO room_capacity
+    FROM rooms
+    WHERE room_id = NEW.room_id;
+
+    IF NEW.capacity > room_capacity THEN
+        RAISE EXCEPTION 'Class capacity (%) exceeds room capacity (%).',
+            NEW.capacity, room_capacity;
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER check_class_room_capacity
+BEFORE INSERT OR UPDATE OF room_id, capacity ON fitnessClasses
+FOR EACH ROW
+EXECUTE FUNCTION check_class_room_capacity();
+
+CREATE INDEX IF NOT EXISTS idx_health_metrics_member_history
+ON healthMetrics (member_id, record_date DESC, metric_id DESC);
