@@ -8,6 +8,250 @@ import sys
 
 import psycopg
 
+# Trainer
+
+def setAvailability(connection, trainerId):
+    try:
+        startTime = datetime.strptime(
+            input("Start (YYYY-MM-DD HH:MM): ").strip(),
+            "%Y-%m-%d %H:%M"
+        )
+        endTime = datetime.strptime(
+            input("End   (YYYY-MM-DD HH:MM): ").strip(),
+            "%Y-%m-%d %H:%M"
+        )
+    except ValueError:
+        print("Enter a date and time like 2027-01-15 09:00.")
+        return
+
+    if endTime <= startTime:
+        print("The end must be after the start.")
+        return
+
+    overlap = connection.execute(
+        """
+        SELECT 1
+        FROM trainerAvailability
+        WHERE trainer_id = %s
+          AND start_time < %s
+          AND end_time > %s
+        LIMIT 1;
+        """,
+        (trainerId, endTime, startTime)
+    ).fetchone()
+
+    if overlap:
+        print("That overlaps an existing availability window.")
+        return
+
+    connection.execute(
+        """
+        INSERT INTO trainerAvailability (trainer_id, start_time, end_time)
+        VALUES (%s, %s, %s);
+        """,
+        (trainerId, startTime, endTime)
+    )
+
+    print("Availability saved.")
+
+def viewTrainerSchedule(connection, trainerId):
+    classes = connection.execute(
+        """
+        SELECT class_name, room_name, start_time, end_time
+        FROM class_schedule
+        WHERE trainer_id = %s
+        ORDER BY start_time, class_id;
+        """,
+        (trainerId,)
+    ).fetchall()
+
+    if not classes:
+        print("No classes assigned to this trainer.")
+        return
+
+    for name, room, startTime, endTime in classes:
+        print(
+            f"{name} | {room} | "
+            f"{startTime:%Y-%m-%d %H:%M} to {endTime:%Y-%m-%d %H:%M}"
+        )
+
+#Admin
+
+def createClass(connection):
+    name = input("Class name: ").strip()
+    if not name or len(name) > 255:
+        print("Enter a class name between 1 and 255 characters.")
+        return
+
+    try:
+        trainerId = int(input("Trainer ID: "))
+        roomId = int(input("Room ID: "))
+        capacity = int(input("Class capacity: "))
+        startTime = datetime.strptime(input("Start (YYYY-MM-DD HH:MM): "), "%Y-%m-%d %H:%M")
+        endTime = datetime.strptime(input("End   (YYYY-MM-DD HH:MM): "), "%Y-%m-%d %H:%M")
+    except ValueError:
+        print("Enter whole numbers for IDs and capacity, and valid dates and times.")
+        return
+
+    if capacity <= 0 or endTime <= startTime:
+        print("Capacity must be positive and the end must be after the start.")
+        return
+
+    available = connection.execute(
+        """
+        SELECT 1 FROM trainerAvailability
+        WHERE trainer_id = %s AND start_time <= %s AND end_time >= %s
+        LIMIT 1;
+        """,
+        (trainerId, startTime, endTime)
+    ).fetchone()
+
+    if not available:
+        print("That trainer has no availability covering the full class.")
+        return
+
+    conflict = connection.execute(
+        """
+        SELECT 1 FROM fitnessClasses
+        WHERE trainer_id = %s AND start_time < %s AND end_time > %s
+        LIMIT 1;
+        """,
+        (trainerId, endTime, startTime)
+    ).fetchone()
+
+    if conflict:
+        print("That trainer already has a class at that time.")
+        return
+
+    error = roomBookingError(connection, roomId, startTime, endTime, capacity)
+    if error:
+        print(error)
+        return
+
+    classId = connection.execute(
+        """
+        INSERT INTO fitnessClasses
+            (trainer_id, room_id, name, start_time, end_time, capacity)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        RETURNING class_id;
+        """,
+        (trainerId, roomId, name, startTime, endTime, capacity)
+    ).fetchone()[0]
+
+    print(f"Class created. Class ID: {classId}")
+
+def roomBookingError(connection, roomId, startTime, endTime, capacity, classId=0):
+    room = connection.execute(
+        "SELECT capacity FROM rooms WHERE room_id = %s;",
+        (roomId,)
+    ).fetchone()
+
+    if room is None:
+        return "Room not found."
+
+    if capacity > room[0]:
+        return "The room is too small for this class."
+
+    conflict = connection.execute(
+        """
+        SELECT 1
+        FROM fitnessClasses
+        WHERE room_id = %s
+          AND start_time < %s
+          AND end_time > %s
+          AND class_id <> %s
+        LIMIT 1;
+        """,
+        (roomId, endTime, startTime, classId)
+    ).fetchone()
+
+    if conflict:
+        return "That room is already booked at that time."
+
+    return None
+
+def changeClassRoom(connection):
+    try:
+        classId = int(input("Class ID: "))
+        roomId = int(input("New room ID: "))
+    except ValueError:
+        print("Enter a number for each ID.")
+        return
+
+    selectedClass = connection.execute(
+        """
+        SELECT start_time, end_time, capacity
+        FROM fitnessClasses
+        WHERE class_id = %s;
+        """,
+        (classId,)
+    ).fetchone()
+
+    if selectedClass is None:
+        print("Class not found.")
+        return
+
+    startTime, endTime, capacity = selectedClass
+    error = roomBookingError(connection, roomId, startTime, endTime, capacity, classId)
+
+    if error:
+        print(error)
+        return
+
+    connection.execute(
+        "UPDATE fitnessClasses SET room_id = %s WHERE class_id = %s;",
+        (roomId, classId)
+    )
+
+    print("Class room updated.")
+
+def addAccount(connection):
+    username = input("New username: ").strip().lower()
+    role = input("Role (member/trainer/admin): ").strip().lower()
+
+    if not username or role not in ("member", "trainer", "admin"):
+        print("Enter a username and a valid role.")
+        return
+
+    memberId = None
+    trainerId = None
+
+    try:
+        if role == "member":
+            memberId = int(input("Existing member ID: "))
+        elif role == "trainer":
+            trainerId = int(input("Existing trainer ID: "))
+    except ValueError:
+        print("Enter a numeric ID.")
+        return
+
+    password = getpass("New app password: ")
+    if not password or password != getpass("Confirm app password: "):
+        print("Enter a password and confirm it.")
+        return
+
+    salt = token_bytes(16)
+    try:
+        connection.execute(
+            """
+            INSERT INTO app_accounts
+                (username, password_salt, password_hash, role, member_id, trainer_id)
+            VALUES (%s, %s, %s, %s, %s, %s);
+            """,
+            (username, salt, hashPassword(password, salt), role, memberId, trainerId)
+        )
+    except psycopg.errors.UniqueViolation:
+        print("That username or linked profile already has an account.")
+        return
+    except psycopg.errors.ForeignKeyViolation:
+        print("That member or trainer ID does not exist.")
+        return
+
+    print("Account created.")
+
+
+# Member
+
 def registerMember(connection):
     name = input("Name: ").strip()
     email = input("Email: ").strip().lower()
@@ -34,7 +278,6 @@ def registerMember(connection):
         return
 
     print(f"Member registered! Your ID is {memberId}.")
-
 
 def updateProfile(connection, memberId):
     name = input("New name: ").strip()
@@ -65,60 +308,6 @@ def updateProfile(connection, memberId):
         print("No member found with that ID.")
     else:
         print("Profile updated!")
-
-def updateGoal(connection, memberId):
-    with connection.cursor() as cursor:
-        cursor.execute(
-            """
-            SELECT goal_id, goal_type, target_value, target_date, status
-            FROM fitnessGoals
-            WHERE member_id = %s
-            ORDER BY goal_id;
-            """,
-            (memberId,)
-        )
-
-        goals = cursor.fetchall()
-
-    if not goals:
-        print("No goals found for that member.")
-        return
-
-    for goalId, goalType, targetValue, targetDate, status in goals:
-        print(
-            f"Goal {goalId}: {goalType} | "
-            f"Target: {targetValue} | Due: {targetDate} | {status}"
-        )
-
-    try:
-        goalId = int(input("Goal ID to update: "))
-    except ValueError:
-        print("Goal ID must be a number.")
-        return
-
-    status = input("New status (active/completed/cancelled): ").strip().lower()
-
-    if status not in ("active", "completed", "cancelled"):
-        print("Please enter active, completed, or cancelled.")
-        return
-
-    with connection.cursor() as cursor:
-        cursor.execute(
-            """
-            UPDATE fitnessGoals
-            SET status = %s
-            WHERE goal_id = %s AND member_id = %s
-            RETURNING goal_id;
-            """,
-            (status, goalId, memberId)
-        )
-
-        updatedGoal = cursor.fetchone()
-
-    if updatedGoal is None:
-        print("That goal does not belong to this member.")
-    else:
-        print("Goal status updated!")
 
 def createGoal(connection, memberId):
     with connection.cursor() as cursor:
@@ -235,6 +424,60 @@ def editGoalTarget(connection, memberId):
             print("Goal no longer exists.")
         else:
             print("Goal target updated!")
+
+def updateGoal(connection, memberId):
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT goal_id, goal_type, target_value, target_date, status
+            FROM fitnessGoals
+            WHERE member_id = %s
+            ORDER BY goal_id;
+            """,
+            (memberId,)
+        )
+
+        goals = cursor.fetchall()
+
+    if not goals:
+        print("No goals found for that member.")
+        return
+
+    for goalId, goalType, targetValue, targetDate, status in goals:
+        print(
+            f"Goal {goalId}: {goalType} | "
+            f"Target: {targetValue} | Due: {targetDate} | {status}"
+        )
+
+    try:
+        goalId = int(input("Goal ID to update: "))
+    except ValueError:
+        print("Goal ID must be a number.")
+        return
+
+    status = input("New status (active/completed/cancelled): ").strip().lower()
+
+    if status not in ("active", "completed", "cancelled"):
+        print("Please enter active, completed, or cancelled.")
+        return
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            UPDATE fitnessGoals
+            SET status = %s
+            WHERE goal_id = %s AND member_id = %s
+            RETURNING goal_id;
+            """,
+            (status, goalId, memberId)
+        )
+
+        updatedGoal = cursor.fetchone()
+
+    if updatedGoal is None:
+        print("That goal does not belong to this member.")
+    else:
+        print("Goal status updated!")
 
 def healthHistory(connection, memberId):
     with connection.cursor() as cursor:
@@ -402,70 +645,11 @@ def registerForClass(connection, memberId):
 
     print("Class registration successful!")
 
-def setAvailability(connection, trainerId):
-    try:
-        startTime = datetime.strptime(
-            input("Start (YYYY-MM-DD HH:MM): ").strip(),
-            "%Y-%m-%d %H:%M"
-        )
-        endTime = datetime.strptime(
-            input("End   (YYYY-MM-DD HH:MM): ").strip(),
-            "%Y-%m-%d %H:%M"
-        )
-    except ValueError:
-        print("Enter a date and time like 2027-01-15 09:00.")
-        return
 
-    if endTime <= startTime:
-        print("The end must be after the start.")
-        return
 
-    overlap = connection.execute(
-        """
-        SELECT 1
-        FROM trainerAvailability
-        WHERE trainer_id = %s
-          AND start_time < %s
-          AND end_time > %s
-        LIMIT 1;
-        """,
-        (trainerId, endTime, startTime)
-    ).fetchone()
 
-    if overlap:
-        print("That overlaps an existing availability window.")
-        return
-
-    connection.execute(
-        """
-        INSERT INTO trainerAvailability (trainer_id, start_time, end_time)
-        VALUES (%s, %s, %s);
-        """,
-        (trainerId, startTime, endTime)
-    )
-
-    print("Availability saved.")
-
-def viewTrainerSchedule(connection, trainerId):
-    classes = connection.execute(
-        """
-        SELECT class_name, room_name, start_time, end_time
-        FROM class_schedule
-        WHERE trainer_id = %s
-        ORDER BY start_time, class_id;
-        """,
-        (trainerId,)
-    ).fetchall()
-
-    if not classes:
-        print("No classes assigned to this trainer.")
-        return
-
-    for name, room, startTime, endTime in classes:
-        print(
-            f"{name} | {room} | "
-            f"{startTime:%Y-%m-%d %H:%M} to {endTime:%Y-%m-%d %H:%M}"
-        )
+def hashPassword(password, salt):
+    return pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 600_000)
 
 def trainerMenu(connection, trainerId):
     trainer = connection.execute(
@@ -492,233 +676,6 @@ def trainerMenu(connection, trainerId):
             return
         else:
             print("Choose 1, 2, or 0.")
-
-def roomBookingError(connection, roomId, startTime, endTime, capacity, classId=0):
-    room = connection.execute(
-        "SELECT capacity FROM rooms WHERE room_id = %s;",
-        (roomId,)
-    ).fetchone()
-
-    if room is None:
-        return "Room not found."
-
-    if capacity > room[0]:
-        return "The room is too small for this class."
-
-    conflict = connection.execute(
-        """
-        SELECT 1
-        FROM fitnessClasses
-        WHERE room_id = %s
-          AND start_time < %s
-          AND end_time > %s
-          AND class_id <> %s
-        LIMIT 1;
-        """,
-        (roomId, endTime, startTime, classId)
-    ).fetchone()
-
-    if conflict:
-        return "That room is already booked at that time."
-
-    return None
-
-
-def createClass(connection):
-    name = input("Class name: ").strip()
-    if not name or len(name) > 255:
-        print("Enter a class name between 1 and 255 characters.")
-        return
-
-    try:
-        trainerId = int(input("Trainer ID: "))
-        roomId = int(input("Room ID: "))
-        capacity = int(input("Class capacity: "))
-        startTime = datetime.strptime(input("Start (YYYY-MM-DD HH:MM): "), "%Y-%m-%d %H:%M")
-        endTime = datetime.strptime(input("End   (YYYY-MM-DD HH:MM): "), "%Y-%m-%d %H:%M")
-    except ValueError:
-        print("Enter whole numbers for IDs and capacity, and valid dates and times.")
-        return
-
-    if capacity <= 0 or endTime <= startTime:
-        print("Capacity must be positive and the end must be after the start.")
-        return
-
-    available = connection.execute(
-        """
-        SELECT 1 FROM trainerAvailability
-        WHERE trainer_id = %s AND start_time <= %s AND end_time >= %s
-        LIMIT 1;
-        """,
-        (trainerId, startTime, endTime)
-    ).fetchone()
-
-    if not available:
-        print("That trainer has no availability covering the full class.")
-        return
-
-    conflict = connection.execute(
-        """
-        SELECT 1 FROM fitnessClasses
-        WHERE trainer_id = %s AND start_time < %s AND end_time > %s
-        LIMIT 1;
-        """,
-        (trainerId, endTime, startTime)
-    ).fetchone()
-
-    if conflict:
-        print("That trainer already has a class at that time.")
-        return
-
-    error = roomBookingError(connection, roomId, startTime, endTime, capacity)
-    if error:
-        print(error)
-        return
-
-    classId = connection.execute(
-        """
-        INSERT INTO fitnessClasses
-            (trainer_id, room_id, name, start_time, end_time, capacity)
-        VALUES (%s, %s, %s, %s, %s, %s)
-        RETURNING class_id;
-        """,
-        (trainerId, roomId, name, startTime, endTime, capacity)
-    ).fetchone()[0]
-
-    print(f"Class created. Class ID: {classId}")
-
-
-def changeClassRoom(connection):
-    try:
-        classId = int(input("Class ID: "))
-        roomId = int(input("New room ID: "))
-    except ValueError:
-        print("Enter a number for each ID.")
-        return
-
-    selectedClass = connection.execute(
-        """
-        SELECT start_time, end_time, capacity
-        FROM fitnessClasses
-        WHERE class_id = %s;
-        """,
-        (classId,)
-    ).fetchone()
-
-    if selectedClass is None:
-        print("Class not found.")
-        return
-
-    startTime, endTime, capacity = selectedClass
-    error = roomBookingError(connection, roomId, startTime, endTime, capacity, classId)
-
-    if error:
-        print(error)
-        return
-
-    connection.execute(
-        "UPDATE fitnessClasses SET room_id = %s WHERE class_id = %s;",
-        (roomId, classId)
-    )
-
-    print("Class room updated.")
-
-
-def adminMenu(connection):
-    while True:
-        print("\nAdmin menu")
-        print("1. Create class")
-        print("2. Change class room")
-        print("0. Back")
-
-        choice = input("Choose an option: ").strip()
-
-        if choice == "1":
-            createClass(connection)
-        elif choice == "2":
-            changeClassRoom(connection)
-        elif choice == "0":
-            return
-        else:
-            print("Choose 1, 2, or 0.")
-
-def hashPassword(password, salt):
-    return pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 600_000)
-
-
-def addAccount(connection):
-    username = input("New username: ").strip().lower()
-    role = input("Role (member/trainer/admin): ").strip().lower()
-
-    if not username or role not in ("member", "trainer", "admin"):
-        print("Enter a username and a valid role.")
-        return
-
-    memberId = None
-    trainerId = None
-
-    try:
-        if role == "member":
-            memberId = int(input("Existing member ID: "))
-        elif role == "trainer":
-            trainerId = int(input("Existing trainer ID: "))
-    except ValueError:
-        print("Enter a numeric ID.")
-        return
-
-    password = getpass("New app password: ")
-    if not password or password != getpass("Confirm app password: "):
-        print("Enter a password and confirm it.")
-        return
-
-    salt = token_bytes(16)
-    try:
-        connection.execute(
-            """
-            INSERT INTO app_accounts
-                (username, password_salt, password_hash, role, member_id, trainer_id)
-            VALUES (%s, %s, %s, %s, %s, %s);
-            """,
-            (username, salt, hashPassword(password, salt), role, memberId, trainerId)
-        )
-    except psycopg.errors.UniqueViolation:
-        print("That username or linked profile already has an account.")
-        return
-    except psycopg.errors.ForeignKeyViolation:
-        print("That member or trainer ID does not exist.")
-        return
-
-    print("Account created.")
-
-
-def signIn(connection):
-    username = input("Username: ").strip().lower()
-    password = getpass("App password: ")
-
-    account = connection.execute(
-        """
-        SELECT password_salt, password_hash, role, member_id, trainer_id
-        FROM app_accounts
-        WHERE username = %s;
-        """,
-        (username,)
-    ).fetchone()
-
-    if account is None:
-        print("Invalid username or password.")
-        return
-
-    salt, savedHash, role, memberId, trainerId = account
-    if not compare_digest(hashPassword(password, salt), savedHash):
-        print("Invalid username or password.")
-        return
-
-    if role == "member":
-        memberMenu(connection, memberId)
-    elif role == "trainer":
-        trainerMenu(connection, trainerId)
-    elif role == "admin":
-        adminMenu(connection)
 
 def memberMenu(connection, memberId):
     while True:
@@ -749,6 +706,52 @@ def memberMenu(connection, memberId):
         else:
             print("Choose an option from 0 to 6.")
 
+def adminMenu(connection):
+    while True:
+        print("\nAdmin menu")
+        print("1. Create class")
+        print("2. Change class room")
+        print("0. Back")
+
+        choice = input("Choose an option: ").strip()
+
+        if choice == "1":
+            createClass(connection)
+        elif choice == "2":
+            changeClassRoom(connection)
+        elif choice == "0":
+            return
+        else:
+            print("Choose 1, 2, or 0.")
+
+def signIn(connection):
+    username = input("Username: ").strip().lower()
+    password = getpass("App password: ")
+
+    account = connection.execute(
+        """
+        SELECT password_salt, password_hash, role, member_id, trainer_id
+        FROM app_accounts
+        WHERE username = %s;
+        """,
+        (username,)
+    ).fetchone()
+
+    if account is None:
+        print("Invalid username or password.")
+        return
+
+    salt, savedHash, role, memberId, trainerId = account
+    if not compare_digest(hashPassword(password, salt), savedHash):
+        print("Invalid username or password.")
+        return
+
+    if role == "member":
+        memberMenu(connection, memberId)
+    elif role == "trainer":
+        trainerMenu(connection, trainerId)
+    elif role == "admin":
+        adminMenu(connection)
 
 def main():
     password = getpass("PostgreSQL password: ")
