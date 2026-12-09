@@ -53,4 +53,4 @@ For a registration demo, add a future availability window as a trainer, create a
 
 ## Demo video
 
-Video link pending recording and upload.
+https://youtu.be/2fgayI60e3E
